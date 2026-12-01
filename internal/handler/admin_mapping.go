@@ -36,5 +36,6 @@ func postgresModelPatch(req dto.ModelPatchRequest) postgres.ModelPatch {
 		ContextWindow:    req.ContextWindow,
 		Enabled:          req.Enabled,
 		ReasoningDefault: req.ReasoningDefault,
+		VisionMode:       req.VisionMode,
 	}
 }

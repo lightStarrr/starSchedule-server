@@ -52,6 +52,8 @@ func (d *Deps) AIModels(c *gin.Context) {
 			"provider_name":   e.ProviderName,
 			"context_window":  e.ContextWindow,
 			"supports_stream": true,
+			"supports_vision": e.VisionMode == "supported",
+			"vision_mode":     visionModeOrUnknown(e.VisionMode),
 			"is_default":      e.Alias == current,
 			"reasoning": reasoningJSON(e.ReasoningMode, e.ReasoningEfforts,
 				reasoningDefaultFor(e.ReasoningMode, e.ReasoningEfforts, settings.ReasoningEffort)),
@@ -116,16 +118,21 @@ func (d *Deps) AIConfig(c *gin.Context) {
 			"display_name":    snap.DisplayName,
 			"context_window":  snap.ContextWindow,
 			"supports_stream": true,
+			"supports_vision": snap.VisionMode == "supported",
+			"vision_mode":     visionModeOrUnknown(snap.VisionMode),
 			"reasoning": reasoningJSON(snap.ReasoningMode, snap.ReasoningEfforts,
 				reasoningDefaultFor(snap.ReasoningMode, snap.ReasoningEfforts, settings.ReasoningEffort)),
 		},
 		"limits": gin.H{
-			"quota_unlimited":   settings.QuotaUnlimited,
-			"rpm":               settings.RPMPerDevice,
-			"inflight":          settings.InflightPerDevice,
-			"max_output_tokens": settings.MaxOutputTokens,
-			"max_input_bytes":   131072,
-			"daily_token_quota": settings.DailyTokenQuota,
+			"quota_unlimited":        settings.QuotaUnlimited,
+			"rpm":                    settings.RPMPerDevice,
+			"inflight":               settings.InflightPerDevice,
+			"max_output_tokens":      settings.MaxOutputTokens,
+			"max_input_bytes":        131072,
+			"max_images":             aiproxy.MaxImagesPerRequest,
+			"max_image_bytes":        aiproxy.MaxImageBytes,
+			"max_total_image_bytes":  aiproxy.MaxTotalImageBytes,
+			"daily_token_quota":      settings.DailyTokenQuota,
 		},
 		"usage": gin.H{
 			"used_tokens":      used,
@@ -230,6 +237,15 @@ func (d *Deps) handleChat(c *gin.Context, caller chatCaller, req *aiproxy.ChatRe
 				err.Error(), map[string]any{"max_input_bytes": maxInputBytes})
 			return
 		}
+		if errors.Is(err, aiproxy.ErrImageTooLarge) {
+			respond.Error(c, http.StatusRequestEntityTooLarge, respond.CodePayloadTooLarge,
+				err.Error(), map[string]any{
+					"max_images":            aiproxy.MaxImagesPerRequest,
+					"max_image_bytes":       aiproxy.MaxImageBytes,
+					"max_total_image_bytes": aiproxy.MaxTotalImageBytes,
+				})
+			return
+		}
 		respond.InvalidArgument(c, err.Error())
 		return
 	}
@@ -258,6 +274,10 @@ func (d *Deps) handleChat(c *gin.Context, caller chatCaller, req *aiproxy.ChatRe
 	if !caller.AllowModelOverride && req.Model != "" && req.Model != snap.Alias {
 		respond.Error(c, http.StatusBadRequest, respond.CodeModelNotAvailable,
 			"指定的模型不可用，请重新获取配置", nil)
+		return
+	}
+	if req.HasImages() && snap.VisionMode == "none" {
+		respond.InvalidArgument(c, "该模型不支持图片理解，请切换支持识图的模型")
 		return
 	}
 
@@ -537,6 +557,13 @@ func mapUpstreamStatus(err error) int {
 		return http.StatusBadGateway
 	}
 	return http.StatusGatewayTimeout
+}
+
+func visionModeOrUnknown(mode string) string {
+	if mode == "" {
+		return "unknown"
+	}
+	return mode
 }
 
 func upstreamCode(err error) string {

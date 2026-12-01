@@ -7,7 +7,7 @@
 - **无信封**：成功直接返回业务对象，失败 `{error:{...}}`
 - **列表**：分页列表为 `{items, next_cursor, has_more, total_estimate?}`；`/ai/models` 不是分页列表，结构见第 6 节
 - **幂等**：注册按 `install_id`，启动上报按 `session_id`，重试必须复用同一值
-- **请求体上限**：所有 JSON 接口 1 MiB，超出返回 `413 PAYLOAD_TOO_LARGE`（`/ai/chat/completions` 另加 `messages` + `tools` + `tool_choice` ≤131072 字节）
+- **请求体上限**：普通 JSON 接口 1 MiB，`POST /ai/chat/completions` 上限 20 MiB，超出返回 `413 PAYLOAD_TOO_LARGE`（`/ai/chat/completions` 另加文本 `messages` + `tools` + `tool_choice` ≤131072 字节，图片最多 5 张、单张解码后 ≤4 MiB、单次合计 ≤12 MiB）
 
 ## 1. 请求头
 
@@ -150,6 +150,8 @@
       "provider_name": "deepseek",
       "context_window": 65536,
       "supports_stream": true,
+      "supports_vision": true,
+      "vision_mode": "supported",
       "is_default": true,
       "reasoning": { "mode": "effort", "efforts": ["minimal", "low", "medium", "high"], "default": "medium" }
     },
@@ -159,6 +161,8 @@
       "provider_name": "deepseek",
       "context_window": 65536,
       "supports_stream": true,
+      "supports_vision": false,
+      "vision_mode": "none",
       "is_default": false,
       "reasoning": { "mode": "fixed", "efforts": [], "default": "" }
     }
@@ -174,18 +178,22 @@
 - **`default` 可能是空串**（后台默认模型在两次查询之间被关闭）：此时 `is_default` 全为 `false`，客户端应兜底取 `items[0]`。
 - 没有可用模型时 `503 AI_NOT_CONFIGURED`（客户端隐藏 AI 入口）。
 - `reasoning.mode`：`effort` 可设置强度、`fixed` 固定带思考（不能传）、`none` 不支持、`unknown` 尚未检测；`reasoning.default` 是**该模型实际会下发的默认档位**：后台只配一个全局值，服务端会把它收敛到本模型支持的档位（就近降档，等距取较低档），再原样返回；模型没有可用档位时为 `""`（表示不下发）。仅 `effort` 模型有意义。
+- `vision_mode`：`supported` 支持图片理解（`supports_vision: true`）、`none` 不支持（向该模型传图会直接返回 `400 INVALID_ARGUMENT`）、`unknown` 尚未检测（允许尝试发图，由上游决定）。
 - 缓存：响应带 `ETag` 与 `Cache-Control: private, max-age=60`；带 `If-None-Match` 命中时返回 `304`，此时**没有 body**，但 `X-Server-Time` 头仍是最新的。
 
 ## 7. GET /ai/config
 
 ```json
 {
-  "model": { "alias": "deepseek-chat", "display_name": "DeepSeek Chat", "context_window": 65536, "supports_stream": true, "reasoning": { "mode": "effort", "efforts": ["minimal", "low", "medium", "high"], "default": "medium" } },
+  "model": { "alias": "deepseek-chat", "display_name": "DeepSeek Chat", "context_window": 65536, "supports_stream": true, "supports_vision": true, "vision_mode": "supported", "reasoning": { "mode": "effort", "efforts": ["minimal", "low", "medium", "high"], "default": "medium" } },
   "limits": {
     "rpm": 20,
     "inflight": 2,
     "max_output_tokens": 4096,
     "max_input_bytes": 131072,
+    "max_images": 5,
+    "max_image_bytes": 4194304,
+    "max_total_image_bytes": 12582912,
     "daily_token_quota": 200000,
     "quota_unlimited": false
   },
@@ -236,9 +244,32 @@
 }
 ```
 
+带图片理解（仅支持内联 `data:image/*;base64,...`，禁止外链 URL）的请求示例：
+
+```json
+{
+  "messages": [
+    {
+      "role": "user",
+      "content": [
+        { "type": "text", "text": "帮我识别这张课表图片里的周三课程" },
+        {
+          "type": "image_url",
+          "image_url": {
+            "url": "data:image/jpeg;base64,/9j/4AAQSkZJRg...",
+            "detail": "high"
+          }
+        }
+      ]
+    }
+  ],
+  "stream": true
+}
+```
+
 | 字段 | 类型 | 必需 | 约束 |
 | --- | --- | --- | --- |
-| `messages` | array | 是 | 1–100 条；`role ∈ {system,user,assistant,tool}`。`system`/`user` 的 `content` 不可空白；`assistant` 需提供 `content` 或 `tool_calls`；`tool` 必须提供 `tool_call_id`（`content` 可为空字符串）。支持可选 `name`、`reasoning_content`（思考模型多轮工具调用回传）。`messages` + `tools` + `tool_choice` 合计 ≤131072 字节，超出返回 `413 PAYLOAD_TOO_LARGE` |
+| `messages` | array | 是 | 1–100 条；`role ∈ {system,user,assistant,tool}`。`content` 支持字符串、`null`（仅 `assistant` 带 `tool_calls` 时）或多模态数组 `[{"type":"text","text":"..."},{"type":"image_url","image_url":{"url":"data:image/jpeg;base64,...","detail":"auto"}}]`。仅 `user` 可传 `image_url`，仅支持 `jpeg/png/webp/gif` 的内联 `data:image/*;base64,...`（**禁止 `http/https` 外链 URL**）。单次最多 `5` 张图、单张解码后 ≤ `4 MiB`、全部图片解码后 ≤ `12 MiB`（超限返回 `413`）；文本 + `tools` + `tool_choice` 合计 ≤131072 字节 |
 | `tools` | array | 否 | 最多 128 个；每项 `type` 必须为 `function`，`function.name` 唯一且 ≤128 字符，`function.parameters`（若提供）需为合法 JSON 对象，支持可选 `function.strict` |
 | `tool_choice` | string \| object | 否 | `"none"` / `"auto"` / `"required"`，或 `{"type":"function","function":{"name":"..."}}`；未传 `tools` 时仅允许 `"none"`，指定函数名时必须存在于 `tools` 中 |
 | `parallel_tool_calls` | bool | 否 | 是否允许单轮并行调用多个工具；未传 `tools` 时传该字段返回 `400 INVALID_ARGUMENT` |

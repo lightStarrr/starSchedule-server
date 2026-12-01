@@ -74,6 +74,7 @@ func modelJSON(m *model.ProviderModel) gin.H {
 		"reasoning_mode":    m.ReasoningMode,
 		"reasoning_efforts": m.ReasoningEfforts,
 		"reasoning_default": m.ReasoningDefault,
+		"vision_mode":       m.VisionMode,
 		"fetched_at":        m.FetchedAt.UTC(),
 	}
 }
@@ -110,6 +111,34 @@ func (d *Deps) ensureDefaultModel(ctx context.Context, m *model.ProviderModel) {
 	if err := d.Store.SetActive(ctx, m.ProviderID, m.ID); err == nil {
 		d.Catalog.Invalidate(ctx)
 	}
+}
+
+// AdminDetectVision POST /api/v1/admin/ai/models/:id/detect-vision
+func (d *Deps) AdminDetectVision(c *gin.Context) {
+	id, err := uuid.Parse(c.Param("id"))
+	if err != nil {
+		respond.InvalidArgument(c, "模型 ID 无效")
+		return
+	}
+	ctx := c.Request.Context()
+	m, err := d.Store.GetModel(ctx, id)
+	if err != nil {
+		if errors.Is(err, store.ErrNotFound) {
+			respond.NotFound(c, "模型不存在")
+			return
+		}
+		respond.Internal(c, "查询模型失败")
+		return
+	}
+	mode := d.detectAndStoreVision(ctx, m)
+	if mode == "unknown" {
+		respond.Error(c, http.StatusBadGateway, respond.CodeUpstreamError,
+			"无法判断该模型的识图能力，请检查供应商配置或稍后重试", nil)
+		return
+	}
+	d.Admin.Audit(ctx, adminFromAny(c), "ai.models.detect_vision", "model", m.ID.String(),
+		map[string]any{"vision_mode": mode}, c.ClientIP())
+	c.JSON(http.StatusOK, gin.H{"vision_mode": mode})
 }
 
 // AdminDetectReasoning POST /api/v1/admin/ai/models/:id/detect-reasoning
@@ -326,6 +355,7 @@ func (d *Deps) AdminListModels(c *gin.Context) {
 			"reasoning_mode":    e.ReasoningMode,
 			"reasoning_efforts": e.ReasoningEfforts,
 			"reasoning_default": e.ReasoningDefault,
+			"vision_mode":       e.VisionMode,
 			"fetched_at":        e.FetchedAt,
 		})
 	}
@@ -396,6 +426,72 @@ func (d *Deps) detectReasoning(ctx context.Context, m *model.ProviderModel, base
 		return "fixed", nil
 	}
 	return "none", nil
+}
+
+// detectVision 通过 1x1 像素图片探测上游是否接受 image_url；
+// 200 只能证明接口接受请求，部分中转网关若静默忽略图片仍需后台手动修正。
+func (d *Deps) detectVision(ctx context.Context, m *model.ProviderModel, baseURL, apiKey string) string {
+	probeCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	defer cancel()
+
+	attemptCtx, done := context.WithTimeout(probeCtx, 15*time.Second)
+	resp, err := d.AI.OpenChat(attemptCtx, baseURL, apiKey, aiproxy.BuildVisionProbe(m.ModelID))
+	if err == nil {
+		var body struct {
+			Choices json.RawMessage `json:"choices"`
+		}
+		decodeErr := json.NewDecoder(io.LimitReader(resp.Body, 64<<10)).Decode(&body)
+		_ = resp.Body.Close()
+		done()
+		if decodeErr != nil || len(body.Choices) == 0 || body.Choices[0] != '[' {
+			return "unknown"
+		}
+		return "supported"
+	}
+	done()
+
+	var up *aiproxy.UpstreamError
+	if !errors.As(err, &up) || (up.StatusCode != http.StatusBadRequest && up.StatusCode != http.StatusUnprocessableEntity) {
+		d.Logger.Warn("探测识图能力失败", "model", m.ModelID, "error", err)
+		return "unknown"
+	}
+
+	// 图片请求被 400/422 拒绝时，再发纯文本基线确认模型本身可用，避免把模型异常误标为不支持识图。
+	baseResp, baseErr := d.AI.OpenChat(probeCtx, baseURL, apiKey, aiproxy.BuildReasoningProbe(m.ModelID, ""))
+	if baseErr != nil {
+		return "unknown"
+	}
+	defer baseResp.Body.Close()
+	var baseBody struct {
+		Choices json.RawMessage `json:"choices"`
+	}
+	if err := json.NewDecoder(io.LimitReader(baseResp.Body, 64<<10)).Decode(&baseBody); err != nil ||
+		len(baseBody.Choices) == 0 || baseBody.Choices[0] != '[' {
+		return "unknown"
+	}
+	return "none"
+}
+
+// detectAndStoreVision 探测识图能力并写回模型，未探测出结果时保持原状。
+func (d *Deps) detectAndStoreVision(ctx context.Context, m *model.ProviderModel) string {
+	p, err := d.Store.GetProvider(ctx, m.ProviderID)
+	if err != nil {
+		return "unknown"
+	}
+	apiKey, err := d.Catalog.Cipher().Decrypt(p.APIKeyCipher)
+	if err != nil {
+		return "unknown"
+	}
+	mode := d.detectVision(ctx, m, p.BaseURL, apiKey)
+	if mode == "unknown" {
+		return mode
+	}
+	if _, err := d.Store.UpdateModel(ctx, m.ID, postgres.ModelPatch{VisionMode: &mode}); err != nil {
+		d.Logger.Warn("写回识图能力失败", "model", m.ModelID, "error", err)
+		return "unknown"
+	}
+	d.Catalog.Invalidate(ctx)
+	return mode
 }
 
 // detectAndStore 探测并写回模型，未探测出结果时保持原状。
@@ -508,6 +604,9 @@ func (d *Deps) AdminSetModelAvailability(c *gin.Context) {
 		if selected.ReasoningMode == "unknown" {
 			d.detectAndStore(ctx, selected)
 		}
+		if selected.VisionMode == "" || selected.VisionMode == "unknown" {
+			d.detectAndStoreVision(ctx, selected)
+		}
 	}
 
 	providerID := ""
@@ -557,6 +656,10 @@ func (d *Deps) AdminUpdateModel(c *gin.Context) {
 	if req.ReasoningDefault != nil && *req.ReasoningDefault != "" &&
 		!aiproxy.IsValidReasoningEffort(*req.ReasoningDefault) {
 		respond.InvalidArgument(c, "思考强度只能是 minimal / low / medium / high")
+		return
+	}
+	if req.VisionMode != nil && !aiproxy.IsValidVisionMode(*req.VisionMode) {
+		respond.InvalidArgument(c, "识图能力只能是 unknown / none / supported")
 		return
 	}
 	// 同一个模型只允许一家供应商启用，直接 PATCH 打开会破坏这个约束

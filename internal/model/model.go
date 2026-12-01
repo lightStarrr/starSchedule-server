@@ -89,6 +89,7 @@ type ProviderModel struct {
 	ReasoningMode    string
 	ReasoningEfforts []string
 	ReasoningDefault string
+	VisionMode       string
 	FetchedAt        time.Time
 	CreatedAt        time.Time
 }
@@ -113,6 +114,7 @@ type CatalogEntry struct {
 	ReasoningMode    string    `json:"reasoning_mode"`
 	ReasoningEfforts []string  `json:"reasoning_efforts"`
 	ReasoningDefault string    `json:"reasoning_default"`
+	VisionMode       string    `json:"vision_mode"`
 	FetchedAt        time.Time `json:"fetched_at"`
 }
 

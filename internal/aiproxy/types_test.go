@@ -1,6 +1,7 @@
 package aiproxy
 
 import (
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"strings"
@@ -255,5 +256,151 @@ func TestEstimatePromptTokensIncludesTools(t *testing.T) {
 	}
 	if withTools.EstimatePromptTokens() <= base.EstimatePromptTokens() {
 		t.Fatalf("含 tools 与 tool_calls 的估算应大于纯文本: %d vs %d", withTools.EstimatePromptTokens(), base.EstimatePromptTokens())
+	}
+}
+
+func TestVisionValidationAndJSONRoundTrip(t *testing.T) {
+	rawJSON := `{
+		"messages": [
+			{
+				"role": "user",
+				"content": [
+					{"type": "text", "text": "识别这张课表"},
+					{"type": "image_url", "image_url": {"url": "` + ProbePNGDataURL + `", "detail": "high"}}
+				]
+			}
+		]
+	}`
+	var req ChatRequest
+	if err := json.Unmarshal([]byte(rawJSON), &req); err != nil {
+		t.Fatalf("解析多模态请求失败: %v", err)
+	}
+	if !req.HasImages() {
+		t.Fatal("HasImages 应返回 true")
+	}
+	if err := req.Validate(4096, 1024); err != nil {
+		t.Fatalf("合法多模态请求校验失败: %v", err)
+	}
+
+	// 序列化的上游载荷应保留 content 数组而非字符串
+	up := req.BuildUpstream("gpt-4o", 2048, false, "")
+	encoded, err := json.Marshal(up)
+	if err != nil {
+		t.Fatalf("序列化上游请求失败: %v", err)
+	}
+	var decoded map[string]any
+	if err := json.Unmarshal(encoded, &decoded); err != nil {
+		t.Fatal(err)
+	}
+	msgs := decoded["messages"].([]any)
+	first := msgs[0].(map[string]any)
+	parts, ok := first["content"].([]any)
+	if !ok || len(parts) != 2 {
+		t.Fatalf("上游消息应保留数组形态 content，实际 %#v", first["content"])
+	}
+
+	// 图片估算按 detail 计算，不把 base64 当字符数
+	highTokens := req.EstimatePromptTokens()
+	req.Messages[0].Parts[1].ImageURL.Detail = "low"
+	lowTokens := req.EstimatePromptTokens()
+	if highTokens <= lowTokens || lowTokens < 85 {
+		t.Fatalf("图片 token 估算异常: high=%d low=%d", highTokens, lowTokens)
+	}
+}
+
+func TestValidateRejectsInvalidVisionInputs(t *testing.T) {
+	tooBigB64 := base64.StdEncoding.EncodeToString(make([]byte, MaxImageBytes+1))
+	tooBigURL := "data:image/png;base64," + tooBigB64
+	threeMiBB64 := base64.StdEncoding.EncodeToString(make([]byte, 3<<20))
+	threeMiBURL := "data:image/jpeg;base64," + threeMiBB64
+
+	cases := []struct {
+		name      string
+		req       ChatRequest
+		wantLarge bool
+	}{
+		{
+			name: "拒绝外链URL",
+			req: ChatRequest{Messages: []Message{{
+				Role:  "user",
+				Parts: []ContentPart{{Type: "image_url", ImageURL: &ImageURL{URL: "https://example.com/a.png"}}},
+			}}},
+		},
+		{
+			name: "拒绝SVG格式",
+			req: ChatRequest{Messages: []Message{{
+				Role:  "user",
+				Parts: []ContentPart{{Type: "image_url", ImageURL: &ImageURL{URL: "data:image/svg+xml;base64,PHN2Zz48L3N2Zz4="}}},
+			}}},
+		},
+		{
+			name: "拒绝非base64编码",
+			req: ChatRequest{Messages: []Message{{
+				Role:  "user",
+				Parts: []ContentPart{{Type: "image_url", ImageURL: &ImageURL{URL: "data:image/png,rawbytes"}}},
+			}}},
+		},
+		{
+			name: "拒绝非user角色带图",
+			req: ChatRequest{Messages: []Message{{
+				Role:  "assistant",
+				Parts: []ContentPart{{Type: "image_url", ImageURL: &ImageURL{URL: ProbePNGDataURL}}},
+			}}},
+		},
+		{
+			name: "拒绝非法detail",
+			req: ChatRequest{Messages: []Message{{
+				Role:  "user",
+				Parts: []ContentPart{{Type: "image_url", ImageURL: &ImageURL{URL: ProbePNGDataURL, Detail: "ultra"}}},
+			}}},
+		},
+		{
+			name: "超过5张图片",
+			req: ChatRequest{Messages: []Message{{
+				Role: "user",
+				Parts: []ContentPart{
+					{Type: "image_url", ImageURL: &ImageURL{URL: ProbePNGDataURL}},
+					{Type: "image_url", ImageURL: &ImageURL{URL: ProbePNGDataURL}},
+					{Type: "image_url", ImageURL: &ImageURL{URL: ProbePNGDataURL}},
+					{Type: "image_url", ImageURL: &ImageURL{URL: ProbePNGDataURL}},
+					{Type: "image_url", ImageURL: &ImageURL{URL: ProbePNGDataURL}},
+					{Type: "image_url", ImageURL: &ImageURL{URL: ProbePNGDataURL}},
+				},
+			}}},
+		},
+		{
+			name: "单张超过4MiB返回ErrImageTooLarge",
+			req: ChatRequest{Messages: []Message{{
+				Role:  "user",
+				Parts: []ContentPart{{Type: "image_url", ImageURL: &ImageURL{URL: tooBigURL}}},
+			}}},
+			wantLarge: true,
+		},
+		{
+			name: "合计超过12MiB返回ErrImageTooLarge",
+			req: ChatRequest{Messages: []Message{{
+				Role: "user",
+				Parts: []ContentPart{
+					{Type: "image_url", ImageURL: &ImageURL{URL: threeMiBURL}},
+					{Type: "image_url", ImageURL: &ImageURL{URL: threeMiBURL}},
+					{Type: "image_url", ImageURL: &ImageURL{URL: threeMiBURL}},
+					{Type: "image_url", ImageURL: &ImageURL{URL: threeMiBURL}},
+					{Type: "image_url", ImageURL: &ImageURL{URL: threeMiBURL}},
+				},
+			}}},
+			wantLarge: true,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			err := tc.req.Validate(4096, 131072)
+			if err == nil {
+				t.Fatal("预期校验失败，实际通过")
+			}
+			if tc.wantLarge && !errors.Is(err, ErrImageTooLarge) {
+				t.Fatalf("期望 ErrImageTooLarge，实际 %v", err)
+			}
+		})
 	}
 }

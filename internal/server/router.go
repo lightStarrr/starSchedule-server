@@ -7,6 +7,7 @@ import (
 
 	"github.com/gin-gonic/gin"
 
+	"github.com/starschedule/server/internal/aiproxy"
 	"github.com/starschedule/server/internal/config"
 	"github.com/starschedule/server/internal/handler"
 	"github.com/starschedule/server/internal/metrics"
@@ -65,60 +66,63 @@ func NewRouter(d *handler.Deps, cfg *config.Config) *gin.Engine {
 		Key:    middleware.ClientIPKey,
 	})
 
-	// JSON 请求体上限：超过会被 respond.BindJSON 转成 413 PAYLOAD_TOO_LARGE
-	v1 := r.Group("/api/v1", middleware.BodyLimit(1<<20))
+	// 请求体上限：普通接口保持 1 MiB，仅对话与试跑放宽到 20 MiB 以承载 Base64 图片。
+	defaultBodyLimit := middleware.BodyLimit(1 << 20)
+	chatBodyLimit := middleware.BodyLimit(aiproxy.MaxChatBodyBytes)
+	v1 := r.Group("/api/v1")
 
 	// 设备侧
-	v1.POST("/devices/register", registerLimit, d.RegisterDevice)
+	v1.POST("/devices/register", defaultBodyLimit, registerLimit, d.RegisterDevice)
 
 	device := v1.Group("", middleware.DeviceAuth(d.Device))
-	device.GET("/devices/me", readLimit, d.Me)
-	device.POST("/launches", launchLimit, d.ReportLaunch)
-	device.GET("/ai/models", readLimit, d.AIModels)
-	device.GET("/ai/config", readLimit, d.AIConfig)
-	device.GET("/ai/usage", readLimit, d.AIUsage)
-	device.POST("/ai/chat/completions", d.AIChat)
+	device.GET("/devices/me", defaultBodyLimit, readLimit, d.Me)
+	device.POST("/launches", defaultBodyLimit, launchLimit, d.ReportLaunch)
+	device.GET("/ai/models", defaultBodyLimit, readLimit, d.AIModels)
+	device.GET("/ai/config", defaultBodyLimit, readLimit, d.AIConfig)
+	device.GET("/ai/usage", defaultBodyLimit, readLimit, d.AIUsage)
+	device.POST("/ai/chat/completions", chatBodyLimit, d.AIChat)
 
 	// 管理端
 	admin := v1.Group("/admin")
-	admin.POST("/login", adminLoginLimit, d.AdminLogin)
+	admin.POST("/login", defaultBodyLimit, adminLoginLimit, d.AdminLogin)
 
 	authed := admin.Group("", middleware.AdminAuth(d.JWT), middleware.CSRFGuard(cfg.CORSOrigins...))
-	authed.POST("/logout", d.AdminLogout)
-	authed.GET("/me", d.AdminMe)
+	authed.POST("/logout", defaultBodyLimit, d.AdminLogout)
+	authed.GET("/me", defaultBodyLimit, d.AdminMe)
 
-	authed.GET("/devices", d.AdminListDevices)
-	authed.GET("/devices/:id", d.AdminDeviceDetail)
-	authed.POST("/devices/:id/ban", d.AdminSetDeviceBan)
+	authed.GET("/devices", defaultBodyLimit, d.AdminListDevices)
+	authed.GET("/devices/:id", defaultBodyLimit, d.AdminDeviceDetail)
+	authed.POST("/devices/:id/ban", defaultBodyLimit, d.AdminSetDeviceBan)
 
-	authed.GET("/stats/overview", d.AdminStatsOverview)
-	authed.GET("/stats/trend", d.AdminStatsTrend)
-	authed.GET("/stats/distribution", d.AdminStatsDistribution)
+	authed.GET("/stats/overview", defaultBodyLimit, d.AdminStatsOverview)
+	authed.GET("/stats/trend", defaultBodyLimit, d.AdminStatsTrend)
+	authed.GET("/stats/distribution", defaultBodyLimit, d.AdminStatsDistribution)
 
-	authed.GET("/ai/providers", d.AdminListProviders)
-	authed.POST("/ai/providers", d.AdminCreateProvider)
-	authed.PATCH("/ai/providers/:id", d.AdminUpdateProvider)
-	authed.DELETE("/ai/providers/:id", d.AdminDeleteProvider)
-	authed.POST("/ai/providers/:id/test", d.AdminTestProvider)
-	authed.POST("/ai/providers/:id/sync-models", d.AdminSyncModels)
+	authed.GET("/ai/providers", defaultBodyLimit, d.AdminListProviders)
+	authed.POST("/ai/providers", defaultBodyLimit, d.AdminCreateProvider)
+	authed.PATCH("/ai/providers/:id", defaultBodyLimit, d.AdminUpdateProvider)
+	authed.DELETE("/ai/providers/:id", defaultBodyLimit, d.AdminDeleteProvider)
+	authed.POST("/ai/providers/:id/test", defaultBodyLimit, d.AdminTestProvider)
+	authed.POST("/ai/providers/:id/sync-models", defaultBodyLimit, d.AdminSyncModels)
 
-	authed.GET("/ai/models", d.AdminListModels)
-	authed.GET("/ai/catalog", d.AdminCatalog)
-	authed.POST("/ai/models", d.AdminCreateModel)
-	authed.PATCH("/ai/models/:id", d.AdminUpdateModel)
-	authed.POST("/ai/models/:id/detect-reasoning", d.AdminDetectReasoning)
-	authed.PUT("/ai/models/default", d.AdminSetDefaultModel)
-	authed.PUT("/ai/models/availability", d.AdminSetModelAvailability)
-	authed.POST("/ai/models/bulk-delete", d.AdminBulkDeleteModels)
-	authed.DELETE("/ai/models/:id", d.AdminDeleteModel)
-	authed.GET("/ai/active", d.AdminGetActive)
-	authed.POST("/ai/playground", d.AIPlayground)
-	authed.GET("/ai/requests", d.AdminListAIRequests)
-	authed.GET("/ai/usage", d.AdminAIUsage)
+	authed.GET("/ai/models", defaultBodyLimit, d.AdminListModels)
+	authed.GET("/ai/catalog", defaultBodyLimit, d.AdminCatalog)
+	authed.POST("/ai/models", defaultBodyLimit, d.AdminCreateModel)
+	authed.PATCH("/ai/models/:id", defaultBodyLimit, d.AdminUpdateModel)
+	authed.POST("/ai/models/:id/detect-reasoning", defaultBodyLimit, d.AdminDetectReasoning)
+	authed.POST("/ai/models/:id/detect-vision", defaultBodyLimit, d.AdminDetectVision)
+	authed.PUT("/ai/models/default", defaultBodyLimit, d.AdminSetDefaultModel)
+	authed.PUT("/ai/models/availability", defaultBodyLimit, d.AdminSetModelAvailability)
+	authed.POST("/ai/models/bulk-delete", defaultBodyLimit, d.AdminBulkDeleteModels)
+	authed.DELETE("/ai/models/:id", defaultBodyLimit, d.AdminDeleteModel)
+	authed.GET("/ai/active", defaultBodyLimit, d.AdminGetActive)
+	authed.POST("/ai/playground", chatBodyLimit, d.AIPlayground)
+	authed.GET("/ai/requests", defaultBodyLimit, d.AdminListAIRequests)
+	authed.GET("/ai/usage", defaultBodyLimit, d.AdminAIUsage)
 
-	authed.GET("/settings", d.AdminGetSettings)
-	authed.PUT("/settings", d.AdminUpdateSettings)
-	authed.GET("/audit", d.AdminAuditLogs)
+	authed.GET("/settings", defaultBodyLimit, d.AdminGetSettings)
+	authed.PUT("/settings", defaultBodyLimit, d.AdminUpdateSettings)
+	authed.GET("/audit", defaultBodyLimit, d.AdminAuditLogs)
 
 	r.NoRoute(func(c *gin.Context) {
 		c.JSON(http.StatusNotFound, gin.H{"error": gin.H{

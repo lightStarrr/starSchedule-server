@@ -45,6 +45,7 @@ const provider = {
 const model = {
 	 reasoning_mode: 'effort',
 	 reasoning_efforts: ['low', 'medium', 'high'],
+  vision_mode: 'supported' as const,
   id: 'm1',
   provider_id: 'p1',
   provider_name: 'deepseek',
@@ -69,6 +70,7 @@ const catalog = {
       context_window: 65536,
       enabled: true,
       source: 'fetched',
+      vision_mode: 'supported',
       fetched_at: '2026-10-31T00:00:00Z',
     },
   ],
@@ -335,5 +337,16 @@ describe('管理后台页面渲染', () => {
         vi.mocked(fetch).mock.calls.some(([input]) => String(input).includes('stream=true')),
       ).toBe(true),
     )
+  })
+
+  it('模型页展示识图列状态', async () => {
+    renderAt('/ai/models')
+    expect((await screen.findAllByText('支持')).length).toBeGreaterThan(0)
+  })
+
+  it('试跑页展示图片上传与识图提示', async () => {
+    renderAt('/ai/playground')
+    expect(await screen.findByText(/支持图片理解/)).toBeInTheDocument()
+    expect(screen.getByRole('button', { name: '图片' })).toBeInTheDocument()
   })
 })

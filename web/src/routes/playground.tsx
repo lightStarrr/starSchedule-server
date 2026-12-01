@@ -1,7 +1,15 @@
 import { useEffect, useRef, useState } from 'react'
 import { useQuery } from '@tanstack/react-query'
 import { Link } from 'react-router'
-import { SendIcon, SquareIcon, Trash2Icon, WandSparklesIcon } from 'lucide-react'
+import { toast } from 'sonner'
+import {
+  ImagePlusIcon,
+  SendIcon,
+  SquareIcon,
+  Trash2Icon,
+  WandSparklesIcon,
+  XIcon,
+} from 'lucide-react'
 import { Alert, AlertDescription, AlertTitle } from '@/components/ui/alert'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
@@ -27,8 +35,60 @@ import { Textarea } from '@/components/ui/textarea'
 import { PageHeader } from '@/components/page-header'
 import { api, errorMessage } from '@/lib/api'
 import { formatNumber } from '@/lib/format'
-import { streamPlayground, type ChatMessage } from '@/lib/stream'
+import { streamPlayground, type ChatMessage, type ContentPart } from '@/lib/stream'
 import type { CatalogResponse } from '@/lib/types'
+
+const ALLOWED_IMAGE_TYPES = new Set(['image/jpeg', 'image/png', 'image/webp', 'image/gif'])
+const MAX_IMAGES = 5
+const MAX_IMAGE_BYTES = 4 * 1024 * 1024
+
+interface PendingImage {
+  id: string
+  name: string
+  url: string
+}
+
+function countMessageImages(msgs: ChatMessage[]): number {
+  let count = 0
+  for (const m of msgs) {
+    if (Array.isArray(m.content)) {
+      for (const p of m.content) {
+        if (p.type === 'image_url') count += 1
+      }
+    }
+  }
+  return count
+}
+
+function MessageBody({ content }: { content: ChatMessage['content'] }) {
+  if (typeof content === 'string') {
+    return <p className="whitespace-pre-wrap text-sm leading-relaxed">{content}</p>
+  }
+  const images = content.filter(
+    (p): p is Extract<ContentPart, { type: 'image_url' }> => p.type === 'image_url',
+  )
+  const texts = content
+    .filter((p): p is Extract<ContentPart, { type: 'text' }> => p.type === 'text')
+    .map((p) => p.text)
+    .join('\n')
+  return (
+    <div className="flex flex-col gap-2">
+      {images.length > 0 ? (
+        <div className="flex flex-wrap gap-2">
+          {images.map((img, idx) => (
+            <img
+              key={idx}
+              src={img.image_url.url}
+              alt={`附件图片 ${idx + 1}`}
+              className="max-h-40 max-w-48 rounded-md border object-contain"
+            />
+          ))}
+        </div>
+      ) : null}
+      {texts ? <p className="whitespace-pre-wrap text-sm leading-relaxed">{texts}</p> : null}
+    </div>
+  )
+}
 
 interface Usage {
   prompt_tokens: number
@@ -66,8 +126,10 @@ export function PlaygroundPage() {
   const selected = items.find((item) => item.alias === modelKey)
   // 后端未返回思考能力时按「未检测」处理，避免误显示为不支持
   const reasoningMode = selected?.reasoning_mode ?? 'unknown'
+  const visionMode = selected?.vision_mode ?? 'unknown'
   const globalEffort = String(settings.data?.effective?.['ai.reasoning_effort'] ?? '')
   const [input, setInput] = useState('')
+  const [pendingImages, setPendingImages] = useState<PendingImage[]>([])
   const [draft, setDraft] = useState('')
   const [streaming, setStreaming] = useState(false)
   const [error, setError] = useState<string | null>(null)
@@ -79,6 +141,7 @@ export function PlaygroundPage() {
 
   const abortRef = useRef<AbortController | null>(null)
   const bottomRef = useRef<HTMLDivElement | null>(null)
+  const fileInputRef = useRef<HTMLInputElement | null>(null)
 
   useEffect(() => {
     bottomRef.current?.scrollIntoView({ behavior: 'smooth' })
@@ -86,13 +149,62 @@ export function PlaygroundPage() {
 
   useEffect(() => () => abortRef.current?.abort(), [])
 
+  const appendFiles = (fileList: FileList | File[]) => {
+    const files = Array.from(fileList)
+    if (files.length === 0) return
+    const usedSlots = countMessageImages(messages) + pendingImages.length
+    let remaining = MAX_IMAGES - usedSlots
+    if (remaining <= 0) {
+      toast.error(`单次对话最多附带 ${MAX_IMAGES} 张图片`)
+      return
+    }
+
+    for (const file of files) {
+      if (remaining <= 0) {
+        toast.error(`最多还可添加的张数已满（上限 ${MAX_IMAGES} 张）`)
+        break
+      }
+      if (!ALLOWED_IMAGE_TYPES.has(file.type)) {
+        toast.error(`${file.name} 格式不支持，仅限 JPEG / PNG / WebP / GIF`)
+        continue
+      }
+      if (file.size > MAX_IMAGE_BYTES) {
+        toast.error(`${file.name} 超过 4 MiB 上限，请压缩后重试`)
+        continue
+      }
+      remaining -= 1
+      const reader = new FileReader()
+      reader.onload = () => {
+        const url = typeof reader.result === 'string' ? reader.result : ''
+        if (!url) return
+        setPendingImages((prev) => [
+          ...prev,
+          { id: `${Date.now()}-${Math.random().toString(36).slice(2)}`, name: file.name || 'image', url },
+        ])
+      }
+      reader.readAsDataURL(file)
+    }
+  }
+
   const send = async () => {
     const content = input.trim()
-    if (!content || streaming || !selected || catalog.isError) return
+    if ((!content && pendingImages.length === 0) || streaming || !selected || catalog.isError) return
 
-    const nextMessages: ChatMessage[] = [...messages, { role: 'user', content }]
+    const messageContent: ChatMessage['content'] =
+      pendingImages.length > 0
+        ? [
+            ...(content ? [{ type: 'text' as const, text: content }] : []),
+            ...pendingImages.map((img) => ({
+              type: 'image_url' as const,
+              image_url: { url: img.url },
+            })),
+          ]
+        : content
+
+    const nextMessages: ChatMessage[] = [...messages, { role: 'user', content: messageContent }]
     setMessages(nextMessages)
     setInput('')
+    setPendingImages([])
     setDraft('')
     setError(null)
     setUsage(null)
@@ -186,7 +298,7 @@ export function PlaygroundPage() {
                       <span className="text-xs font-medium text-muted-foreground">
                         {message.role === 'user' ? '你' : '助手'}
                       </span>
-                      <p className="whitespace-pre-wrap text-sm leading-relaxed">{message.content}</p>
+                      <MessageBody content={message.content} />
                     </div>
                   ))}
                   {draft ? (
@@ -208,11 +320,45 @@ export function PlaygroundPage() {
             ) : null}
 
             <div className="flex flex-col gap-2">
+              {pendingImages.length > 0 ? (
+                <div className="flex flex-wrap gap-2 rounded-lg border bg-muted/20 p-2">
+                  {pendingImages.map((img) => (
+                    <div key={img.id} className="relative">
+                      <img
+                        src={img.url}
+                        alt={img.name}
+                        className="h-16 w-16 rounded-md border object-cover"
+                      />
+                      <button
+                        type="button"
+                        aria-label={`移除 ${img.name}`}
+                        onClick={() =>
+                          setPendingImages((prev) => prev.filter((item) => item.id !== img.id))
+                        }
+                        className="absolute -top-1.5 -right-1.5 flex size-5 items-center justify-center rounded-full border bg-background text-muted-foreground shadow-sm hover:text-foreground"
+                      >
+                        <XIcon className="size-3" />
+                      </button>
+                    </div>
+                  ))}
+                </div>
+              ) : null}
               <Textarea
                 value={input}
                 onChange={(event) => setInput(event.target.value)}
-                placeholder="输入消息，Ctrl + Enter 发送"
+                placeholder="输入消息，Ctrl + Enter 发送（支持粘贴或上传图片）"
                 className="min-h-20 resize-none"
+                onPaste={(event) => {
+                  const items = Array.from(event.clipboardData?.items ?? [])
+                  const imageFiles = items
+                    .filter((item) => item.kind === 'file' && item.type.startsWith('image/'))
+                    .map((item) => item.getAsFile())
+                    .filter((file): file is File => file !== null)
+                  if (imageFiles.length > 0) {
+                    event.preventDefault()
+                    appendFiles(imageFiles)
+                  }
+                }}
                 onKeyDown={(event) => {
                   if ((event.metaKey || event.ctrlKey) && event.key === 'Enter') {
                     event.preventDefault()
@@ -220,10 +366,40 @@ export function PlaygroundPage() {
                   }
                 }}
               />
+              <input
+                ref={fileInputRef}
+                type="file"
+                accept="image/jpeg,image/png,image/webp,image/gif"
+                multiple
+                className="hidden"
+                onChange={(event) => {
+                  if (event.target.files) appendFiles(event.target.files)
+                  event.target.value = ''
+                }}
+              />
               <div className="flex items-center gap-2">
-                <Button size="sm" onClick={() => void send()} disabled={streaming || !input.trim() || !selected || catalog.isError}>
+                <Button
+                  size="sm"
+                  onClick={() => void send()}
+                  disabled={
+                    streaming ||
+                    (!input.trim() && pendingImages.length === 0) ||
+                    !selected ||
+                    catalog.isError
+                  }
+                >
                   <SendIcon data-icon="inline-start" />
                   发送
+                </Button>
+                <Button
+                  type="button"
+                  variant="outline"
+                  size="sm"
+                  disabled={streaming || !selected || visionMode === 'none'}
+                  onClick={() => fileInputRef.current?.click()}
+                >
+                  <ImagePlusIcon data-icon="inline-start" />
+                  图片
                 </Button>
                 <Button variant="outline" size="sm" onClick={stop} disabled={!streaming}>
                   <SquareIcon data-icon="inline-start" />
@@ -235,6 +411,7 @@ export function PlaygroundPage() {
                   className="ml-auto"
                   onClick={() => {
                     setMessages([])
+                    setPendingImages([])
                     setDraft('')
                     setUsage(null)
                     setFirstTokenMs(null)
@@ -360,6 +537,17 @@ export function PlaygroundPage() {
                           : '该模型不支持设置思考强度。'}
                     </FieldDescription>
                   )}
+                </Field>
+
+                <Field>
+                  <FieldLabel>识图能力</FieldLabel>
+                  <FieldDescription>
+                    {visionMode === 'supported'
+                      ? '支持图片理解，可点击「图片」或直接粘贴截图测试（单张 ≤4 MiB，单次对话最多 5 张）。'
+                      : visionMode === 'none'
+                        ? '该模型不支持识图，如中转实际支持可在模型页手动标记。'
+                        : '尚未检测该模型的识图能力，也可直接附带图片发送测试。'}
+                  </FieldDescription>
                 </Field>
               </FieldGroup>
             </CardContent>

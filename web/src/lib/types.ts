@@ -102,6 +102,7 @@ export interface Provider {
 }
 
 export type ReasoningMode = 'unknown' | 'none' | 'effort' | 'fixed'
+export type VisionMode = 'unknown' | 'none' | 'supported'
 
 export interface ModelInfo {
   id: string
@@ -116,6 +117,7 @@ export interface ModelInfo {
   reasoning_mode: ReasoningMode
   reasoning_efforts: string[] | null
   reasoning_default: string
+  vision_mode?: VisionMode
   fetched_at: string
 }
 
@@ -141,6 +143,7 @@ export interface CatalogEntry {
   reasoning_mode: ReasoningMode
   reasoning_efforts: string[] | null
   reasoning_default: string
+  vision_mode?: VisionMode
 }
 
 export interface CatalogResponse {

@@ -83,6 +83,7 @@ type ModelPatchRequest struct {
 	ContextWindow    *int    `json:"context_window" binding:"omitempty,min=0,max=10000000"`
 	Enabled          *bool   `json:"enabled"`
 	ReasoningDefault *string `json:"reasoning_default"`
+	VisionMode       *string `json:"vision_mode"`
 }
 
 type BanRequest struct {

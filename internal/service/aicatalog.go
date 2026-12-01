@@ -36,6 +36,7 @@ type CatalogSnapshot struct {
 	ReasoningMode    string    `json:"reasoning_mode"`
 	ReasoningEfforts []string  `json:"reasoning_efforts"`
 	ReasoningDefault string    `json:"reasoning_default"`
+	VisionMode       string    `json:"vision_mode"`
 }
 
 // AICatalog 管理供应商与模型，并把「当前生效配置」缓存在 Redis。
@@ -93,6 +94,7 @@ func (c *AICatalog) Snapshot(ctx context.Context) (*CatalogSnapshot, error) {
 			ReasoningMode:    active.Model.ReasoningMode,
 			ReasoningEfforts: active.Model.ReasoningEfforts,
 			ReasoningDefault: active.Model.ReasoningDefault,
+			VisionMode:       active.Model.VisionMode,
 		}
 	} else {
 		// 没有显式默认时，取第一个可用模型，避免用户必须先设置默认才能用
@@ -137,6 +139,7 @@ func (c *AICatalog) snapshotForEntry(ctx context.Context, e model.CatalogEntry) 
 		ReasoningMode:    e.ReasoningMode,
 		ReasoningEfforts: e.ReasoningEfforts,
 		ReasoningDefault: e.ReasoningDefault,
+		VisionMode:       e.VisionMode,
 	}, nil
 }
 

@@ -5,7 +5,7 @@ import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { z } from 'zod'
 import { toast } from 'sonner'
 import { Link } from 'react-router'
-import { CpuIcon, MoreHorizontalIcon, PlusIcon, SparklesIcon, Trash2Icon } from 'lucide-react'
+import { CpuIcon, EyeIcon, MoreHorizontalIcon, PlusIcon, SparklesIcon, Trash2Icon } from 'lucide-react'
 import {
   AlertDialog,
   AlertDialogAction,
@@ -66,7 +66,7 @@ import {
 import { PageHeader } from '@/components/page-header'
 import { api, errorMessage } from '@/lib/api'
 import { formatNumber } from '@/lib/format'
-import type { ActiveAI, ModelInfo, Provider } from '@/lib/types'
+import type { ActiveAI, ModelInfo, Provider, VisionMode } from '@/lib/types'
 
 const modelSchema = z.object({
   provider_id: z.string().min(1, '请选择供应商'),
@@ -104,6 +104,12 @@ function ModelReasoning({ model }: { model: ModelInfo }) {
     </div>
   }
   return <Badge variant="outline">{model.reasoning_mode === 'fixed' ? '固定开启' : model.reasoning_mode === 'none' ? '不支持' : '未检测'}</Badge>
+}
+
+function ModelVision({ mode }: { mode?: VisionMode }) {
+  if (mode === 'supported') return <Badge variant="secondary">支持</Badge>
+  if (mode === 'none') return <Badge variant="outline">不支持</Badge>
+  return <Badge variant="outline">未检测</Badge>
 }
 
 export function ModelsPage() {
@@ -199,6 +205,31 @@ export function ModelsPage() {
             ? '固定带思考'
             : '不支持思考强度'
       toast.success(`检测完成：${label}`)
+      invalidate()
+    },
+    onError: (error) => toast.error(errorMessage(error)),
+  })
+
+  const detectVision = useMutation({
+    mutationFn: (modelId: string) =>
+      api<{ vision_mode: VisionMode }>(`/admin/ai/models/${modelId}/detect-vision`, {
+        method: 'POST',
+      }),
+    onSuccess: (result) => {
+      toast.success(result.vision_mode === 'supported' ? '检测完成：支持识图' : '检测完成：不支持识图')
+      invalidate()
+    },
+    onError: (error) => toast.error(errorMessage(error)),
+  })
+
+  const setVisionMode = useMutation({
+    mutationFn: (vars: { modelId: string; visionMode: VisionMode }) =>
+      api(`/admin/ai/models/${vars.modelId}`, {
+        method: 'PATCH',
+        body: { vision_mode: vars.visionMode },
+      }),
+    onSuccess: (_data, vars) => {
+      toast.success(vars.visionMode === 'supported' ? '已标记为支持识图' : '已标记为不支持识图')
       invalidate()
     },
     onError: (error) => toast.error(errorMessage(error)),
@@ -485,7 +516,10 @@ export function ModelsPage() {
                   <Switch checked={group.enabled} disabled={setAvailability.isPending} aria-label={`启用 ${group.modelId}`}
                     onCheckedChange={(enabled) => setAvailability.mutate({ modelId: group.modelId, enabled })} />
                 </div>
-                <ModelReasoning model={group.active} />
+                <div className="flex flex-wrap items-center gap-2">
+                  <ModelReasoning model={group.active} />
+                  <ModelVision mode={group.active.vision_mode} />
+                </div>
                 <Select value={group.active.provider_id} disabled={setAvailability.isPending}
                   onValueChange={(value) => value && setAvailability.mutate({ modelId: group.modelId, enabled: true, providerId: value })}
                   items={group.rows.map((row) => ({ value: row.provider_id, label: row.provider_name }))}>
@@ -494,6 +528,20 @@ export function ModelsPage() {
                 </Select>
                 <div className="flex flex-wrap gap-2">
                   <Button variant="outline" size="sm" disabled={detectReasoning.isPending} onClick={() => detectReasoning.mutate(group.active.id)}>检测思考能力</Button>
+                  <Button variant="outline" size="sm" disabled={detectVision.isPending} onClick={() => detectVision.mutate(group.active.id)}>检测识图能力</Button>
+                  <Button
+                    variant="outline"
+                    size="sm"
+                    disabled={setVisionMode.isPending}
+                    onClick={() =>
+                      setVisionMode.mutate({
+                        modelId: group.active.id,
+                        visionMode: group.active.vision_mode === 'supported' ? 'none' : 'supported',
+                      })
+                    }
+                  >
+                    {group.active.vision_mode === 'supported' ? '标为不支持识图' : '标为支持识图'}
+                  </Button>
                   <Button variant="ghost" size="sm" onClick={() => setPendingDelete(group)}>删除</Button>
                 </div>
               </div>)}
@@ -504,6 +552,7 @@ export function ModelsPage() {
                   <TableHead>模型</TableHead>
                   <TableHead>供应商</TableHead>
                   <TableHead className="hidden md:table-cell">思考</TableHead>
+                  <TableHead className="hidden md:table-cell">识图</TableHead>
                   <TableHead className="hidden lg:table-cell text-right">上下文</TableHead>
                   <TableHead className="hidden sm:table-cell">来源</TableHead>
                   <TableHead className="text-center">可用</TableHead>
@@ -572,6 +621,9 @@ export function ModelsPage() {
                     <TableCell className="hidden md:table-cell">
                       <ModelReasoning model={group.active} />
                     </TableCell>
+                    <TableCell className="hidden md:table-cell">
+                      <ModelVision mode={group.active.vision_mode} />
+                    </TableCell>
                     <TableCell className="hidden lg:table-cell text-right tabular-nums">
                       {group.active.context_window ? formatNumber(group.active.context_window) : '—'}
                     </TableCell>
@@ -611,6 +663,35 @@ export function ModelsPage() {
                           >
                             <SparklesIcon />
                             检测思考能力
+                          </DropdownMenuItem>
+                          <DropdownMenuItem
+                            disabled={detectVision.isPending}
+                            onClick={() => detectVision.mutate(group.active.id)}
+                          >
+                            <EyeIcon />
+                            检测识图能力
+                          </DropdownMenuItem>
+                          <DropdownMenuItem
+                            disabled={setVisionMode.isPending}
+                            onClick={() =>
+                              setVisionMode.mutate({
+                                modelId: group.active.id,
+                                visionMode: 'supported',
+                              })
+                            }
+                          >
+                            标记支持识图
+                          </DropdownMenuItem>
+                          <DropdownMenuItem
+                            disabled={setVisionMode.isPending}
+                            onClick={() =>
+                              setVisionMode.mutate({
+                                modelId: group.active.id,
+                                visionMode: 'none',
+                              })
+                            }
+                          >
+                            标记不支持识图
                           </DropdownMenuItem>
                           <DropdownMenuSeparator />
                           <DropdownMenuItem variant="destructive" onClick={() => setPendingDelete(group)}>
